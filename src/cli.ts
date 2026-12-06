@@ -6,7 +6,7 @@
 // out unless --include-private is given.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 const HELP = `claude-sessions - read past Claude Code sessions
 
@@ -117,7 +117,10 @@ const SECRET_PATTERNS: RegExp[] = [
 // NAME=value / "name": "value" where the name says key/token/secret/password.
 const NAMED_SECRET =
   /\b([A-Za-z0-9_]*(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|pwd|auth|credential|private[_-]?key|access[_-]?key)[A-Za-z0-9_]*)(["']?\s*[:=]\s*["']?)([^\s"'&,;)}\]]{8,})/gi;
-const BEARER = /\b(Bearer|Basic|token)\s+([A-Za-z0-9._~+\/=\-]{16,})/g;
+const BEARER = /\b(Bearer|Basic|token)\s+([A-Za-z0-9._~+\/=\-]{16,})/gi;
+// Quoted values may be short or hold spaces: PASSWORD="hunter2", "secret": "correct horse battery".
+const NAMED_QUOTED =
+  /\b([A-Za-z0-9_]*(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|pwd|credential|private[_-]?key|access[_-]?key)[A-Za-z0-9_]*)((?:\\?["'])?\s*[:=]\s*)(\\?["'])([^"'\\\n]{4,}?)\3/gi;
 // High-entropy blobs: 32+ chars mixing upper, lower and digits (not uuids, paths or hex SHAs).
 const BLOB = /[A-Za-z0-9+\/_\-]{32,}/g;
 
@@ -127,6 +130,8 @@ export function maskSecrets(text: string): string {
   for (const re of SECRET_PATTERNS) t = t.replace(re, (m) => mask(m));
   t = t.replace(NAMED_SECRET, (_m, name, sep, value) =>
     /^\$|^<|^\{|^process\.env|^os\.environ|^\.\.\.$/.test(value) ? `${name}${sep}${value}` : `${name}${sep}${mask(value)}`);
+  t = t.replace(NAMED_QUOTED, (m, name, sep, q, value) =>
+    value.includes("…[masked]") || /^\$|^<|^\{|^process\.env|^os\.environ/.test(value) ? m : `${name}${sep}${q}${mask(value)}${q}`);
   t = t.replace(BEARER, (_m, kind, value) => `${kind} ${mask(value)}`);
   t = t.replace(BLOB, (m) =>
     /[A-Z]/.test(m) && /[a-z]/.test(m) && /\d/.test(m) && !m.includes("/") ? mask(m) : m);
@@ -212,8 +217,10 @@ export function parsePrivate(text: string, where = "private.json"): PrivateList 
   let j: any;
   try { j = JSON.parse(text); } catch { throw new Error(`${where} is not valid JSON; fix it or move it away`); }
   if (!j || typeof j !== "object" || Array.isArray(j)) throw new Error(`${where} must be an object with "projects" and "sessions" lists`);
+  const unknown = Object.keys(j).filter((k) => k !== "projects" && k !== "sessions" && !k.startsWith("_"));
+  if (unknown.length) throw new Error(`${where}: unknown key "${unknown[0]}" (expected "projects" and "sessions")`);
   const list = (k: string): string[] => {
-    const v = j[k] ?? [];
+    const v = j[k] === undefined ? [] : j[k];
     if (!Array.isArray(v) || v.some((x) => typeof x !== "string" || !x.trim()))
       throw new Error(`${where}: "${k}" must be a list of non-empty strings`);
     return v.map((x: string) => x.trim());
@@ -233,11 +240,18 @@ export function isPrivateSlug(slug: string, entries: string[]): boolean {
   for (const e of entries) {
     if (!e.startsWith("-") && !/^[~\/$]/.test(e) && base === e.toLowerCase()) return true;
     const s = e.startsWith("-") ? e.toLowerCase()
-      : slugify(/^[~\/$]/.test(e) ? expandHome(e).replace(/\/+$/, "") : join(homedir(), "projects", e)).toLowerCase();
+      : slugify(/^[~\/$]/.test(e) ? resolve(expandHome(e)) : join(homedir(), "projects", e)).toLowerCase();
     if (l === s || l.startsWith(s + "--claude-worktrees-")) return true;
     if (new RegExp(escRe(s) + EMBEDDED_TAIL).test(l)) return true;
   }
   return false;
+}
+// A folder is private when it or any folder above it is a private project.
+export function insidePrivate(path: string, entries: string[]): boolean {
+  for (let p = resolve(path); ; p = dirname(p)) {
+    if (isPrivateSlug(slugify(p), entries)) return true;
+    if (p === dirname(p)) return false;
+  }
 }
 let PRIV: PrivateList = { projects: [], sessions: [] };
 const isPrivateSession = (id: string) => PRIV.sessions.some((p) => id.toLowerCase().startsWith(p));
@@ -447,7 +461,7 @@ async function parseSession(f: FileRef, since: number, opts: { all: boolean; gre
     else if (!WANTED.some((w) => line.includes(w))) continue;
     let r: any;
     try { r = JSON.parse(line); } catch { continue; }
-    if (r.type === "custom-title" && r.customTitle) { s.title = r.customTitle; continue; }
+    if (r.type === "custom-title" && r.customTitle) { s.title = maskSecrets(String(r.customTitle)); continue; }
     const ts: string | undefined = r.timestamp;
     if (!ts || Date.parse(ts) < since) continue;
     if (r.isSidechain && !opts.all && !f.subagentOf) continue;
@@ -457,7 +471,7 @@ async function parseSession(f: FileRef, since: number, opts: { all: boolean; gre
     const msg = r.message ?? {};
     if (g) {
       const body = r.type === "user" ? cleanUserText(textOf(msg.content), r, null) : textOf(msg.content);
-      for (const l of (body ?? "").split("\n")) {
+      for (const l of maskSecrets(body ?? "").split("\n")) {
         if (!needle.test(l)) continue;
         const sn = snippet(l, needle);
         if (sn) g.hits.push({ ts, session: f.id, project: s.project, role: r.type, line: sn });
@@ -467,7 +481,7 @@ async function parseSession(f: FileRef, since: number, opts: { all: boolean; gre
           if (c?.type !== "tool_use") continue;
           const tool = String(c.name ?? "?");
           let matched = false;
-          for (const l of toolInputText(tool, c.input).split("\n")) {
+          for (const l of maskSecrets(toolInputText(tool, c.input)).split("\n")) {
             if (!needle.test(l)) continue;
             const sn = snippet(l, needle);
             if (sn) { g.hits.push({ ts, session: f.id, project: s.project, role: "tool", tool, line: sn }); matched = true; }
@@ -588,7 +602,7 @@ async function main() {
     }
   }
   const repo = o.repo ? repoTarget(o.repo) : undefined;
-  if (repo && PRIV.projects.length && isPrivateSlug(slugify(repo.path), PRIV.projects))
+  if (repo && PRIV.projects.length && insidePrivate(repo.path, PRIV.projects))
     die(`${repo.label} is a private project (--include-private to show)`, 1);
 
   const narrow = (!!o.project || !!repo) && (!!o.grep || !!o.session);

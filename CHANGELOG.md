@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.1 - 2026-12-06
+
+### Fixed
+- Grep no longer prints the middle lines of a private key (PEM) block: a message or tool input is masked whole before it is split into lines.
+- Session titles are masked in every output, including `--grep --json`.
+- `bearer <token>` in lower case, and quoted secret values that are short or contain spaces (`PASSWORD="hunter2"`), are masked.
+- `--repo` on a folder inside a private project exits 1, like the project folder itself.
+- A path entry in `private.json` such as `~/projects/./x` or `~/projects/x/` matches its project.
+
+### Changed
+- `private.json` with an unknown key (such as `project`) or a `null` list is an error instead of hiding nothing. Keys starting with `_` are allowed for comments.
+
 ## 0.2.0 - 2026-12-06
 
 ### Added

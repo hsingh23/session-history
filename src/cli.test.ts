@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { homedir } from "node:os";
-import { displayName, grepNeedles, isCorrection, isPrivateSlug, maskSecrets, parsePrivate, parseSince, repoTarget, snippet, toolInputText, toolRepoRef } from "./cli";
+import { displayName, grepNeedles, insidePrivate, isCorrection, isPrivateSlug, maskSecrets, parsePrivate, parseSince, repoTarget, snippet, toolInputText, toolRepoRef } from "./cli";
 
 describe("maskSecrets", () => {
   const cases = [
@@ -126,5 +126,63 @@ describe("repo matching", () => {
     expect(toolRepoRef("Bash", { command: "git -C ~/projects/my-cli status" }, re)).toBe("commands");
     expect(toolRepoRef("Agent", { prompt: "look at ~/projects/my-cli" }, re)).toBe("other");
     expect(toolRepoRef("Bash", { command: "ls ~/projects/other" }, re)).toBeNull();
+  });
+});
+
+// Regressions from the 2026-12-06 Codex review.
+describe("review fixes", () => {
+  const H = homedir();
+  test("lowercase bearer and short or spaced quoted passwords are masked", () => {
+    expect(maskSecrets("authorization: bearer QUJDREVGR0hJSktMTU5PUA==")).not.toContain("QUJDREVG");
+    expect(maskSecrets('PASSWORD="hunter2x"')).not.toContain("hunter2x");
+    expect(maskSecrets('"secret": "correct horse battery staple"')).not.toContain("horse battery");
+    expect(maskSecrets('{\\"api_key\\": \\"abc def ghi\\"}')).not.toContain("def ghi");
+    expect(maskSecrets('password: "$DB_PASS"')).toContain("$DB_PASS");
+    expect(maskSecrets("the token count was high")).toBe("the token count was high");
+  });
+  test("private.json: unknown keys and null lists are errors, not 'nothing is private'", () => {
+    expect(() => parsePrivate('{"project": ["diary"]}')).toThrow(/unknown key "project"/);
+    expect(() => parsePrivate('{"projects": null}')).toThrow(/list of non-empty strings/);
+    expect(parsePrivate('{"_comment": "x", "projects": ["diary"]}').projects).toEqual(["diary"]);
+  });
+  test("path entries are normalised", () => {
+    const d = (H + "/projects/diary").replace(/[^A-Za-z0-9]/g, "-");
+    expect(isPrivateSlug(d, ["~/projects/./diary"])).toBe(true);
+    expect(isPrivateSlug(d, ["~/projects/x/../diary/"])).toBe(true);
+  });
+  test("a folder inside a private project is private", () => {
+    expect(insidePrivate(H + "/projects/diary/src/a", ["diary"])).toBe(true);
+    expect(insidePrivate(H + "/projects/diary-public", ["diary"])).toBe(false);
+    expect(insidePrivate(H + "/projects/other", ["diary"])).toBe(false);
+  });
+  test("end to end: PEM bodies, titles and tool inputs stay masked; --repo below a private folder exits 1", async () => {
+    const { mkdtempSync, mkdirSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const root = mkdtempSync(tmpdir() + "/cs-test-");
+    const projects = root + "/projects", cfg = root + "/cfg";
+    mkdirSync(projects + "/-tmp-public", { recursive: true });
+    mkdirSync(cfg);
+    writeFileSync(cfg + "/private.json", JSON.stringify({ projects: ["diary"] }));
+    const ts = new Date().toISOString();
+    const pem = "-----BEGIN PRIVATE KEY-----\nmarker KEYBODYmaterial\n-----END PRIVATE KEY-----";
+    const tok = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345";
+    const lines = [
+      { type: "custom-title", customTitle: "marker " + tok },
+      { type: "user", timestamp: ts, cwd: "/tmp/public", message: { content: pem } },
+      { type: "assistant", timestamp: ts, message: { content: [{ type: "tool_use", id: "t1", name: "Write", input: { file_path: "/tmp/k.pem", content: pem + "\nmarker plain line" } }] } },
+    ];
+    writeFileSync(projects + "/-tmp-public/1d5b7c4f-8cb5-409c-9141-939adc2de938.jsonl", lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+    const env = { ...process.env, CLAUDE_PROJECTS_DIR: projects, CLAUDE_SESSIONS_CONFIG_DIR: cfg };
+    const run = (args: string[]) => Bun.spawnSync(["bun", import.meta.dir + "/cli.ts", ...args], { env });
+    for (const args of [["--grep", "marker", "--tools", "--json"], ["--grep", "marker", "--tools"], ["--grep", "marker", "--json"]]) {
+      const r = run([...args, "--since", "all"]);
+      const out = r.stdout.toString() + r.stderr.toString();
+      expect(r.exitCode).toBe(0);
+      if (args.includes("--tools")) expect(out).toContain("marker plain line");
+      expect(out).not.toContain("KEYBODY");
+      expect(out).not.toContain("abcdefghijklmnop");
+    }
+    const r = run(["--repo", H + "/projects/diary/src"]);
+    expect(r.exitCode).toBe(1);
   });
 });

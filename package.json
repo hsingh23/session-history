@@ -1,6 +1,6 @@
 {
   "name": "claude-sessions",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Read past Claude Code sessions: user messages, corrections, tool errors, skills, grep over messages and tool calls, sessions by folder",
   "type": "module",
   "bin": {

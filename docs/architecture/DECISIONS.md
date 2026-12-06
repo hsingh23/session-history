@@ -38,3 +38,13 @@
 4. **Plugin packaging.** The repository root is both an Agent Plugin (`plugin.json`, `skills/session-history/`) and a Claude Code plugin marketplace (`.claude-plugin/`). The plugin is named `session-history` because Claude Code reserves `claude-*` names for Anthropic; the CLI keeps its name. The skill falls back to `bun <skill>/../../src/cli.ts` when the CLI is not on PATH, so installing the plugin is the only step. The public skill is a generic copy; the owner's personal skill keeps machine-specific notes.
    - **`bun run check-public`** fails when a tracked file contains the OS username, home path or slug, a private.json entry, or one of the machine's own project names, printing only file and kind. Tests use `homedir()` and placeholder names.
    - The first commit's history names private project and folder names, so the public repository should be created from a single squashed commit of a checked tree (a `public` branch), not from this history.
+
+## 2026-12-06: review fixes (v0.2.1)
+
+A Codex review probed the private list and masking with synthetic transcripts. Fixed the cases that print a secret or fail open on the private list; left the rest.
+
+- Masking runs on the whole message or tool input before it is split into lines. Masking each line alone missed the body of a multi-line PEM key, because only the BEGIN line identifies it. Cost: no measurable change on a 30-day grep (3.5 s vs 3.7 s, within noise).
+- `private.json` rejects unknown keys and `null` lists. A typo that silently hides nothing is worse than an error for a privacy setting. `_`-prefixed keys stay allowed for comments.
+- `--repo` checks the folder and every folder above it against the private list.
+- Quoted values after a secret-like name are masked from 4 characters, even with spaces. This over-masks things like `token: "next page"`; hiding too much is the safe side.
+- Not changed: `--repo` name matching still counts other users' home folders and sibling folders whose name continues with a space (rare, and only over-counts); private session ids are not matched inside scratchpad folder names (no session entries are in use); `--grep` echoes the term the user typed.
