@@ -1,0 +1,14 @@
+{
+  "name": "session-history",
+  "owner": {
+    "name": "claude-sessions maintainers"
+  },
+  "plugins": [
+    {
+      "name": "session-history",
+      "source": "./",
+      "description": "The session-history skill and the claude-sessions CLI for reading past Claude Code sessions."
+    }
+  ],
+  "description": "Read past Claude Code sessions: the session-history skill plus the claude-sessions CLI."
+}
