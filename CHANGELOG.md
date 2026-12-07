@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.0 - 2026-12-06
+
+### Added
+- `--denials`: denied tool calls grouped by kind and reason (auto-mode classifier, built-in safety check, PreToolUse hook, permission rule, harness block, user rejection), with projects, sessions, last date and a short masked command head. A tool call copied into a forked session counts once.
+- `--usage`: tokens per session and project (input + cache writes, cache reads, output, once per message id), peak main-thread context with sessions over 400K flagged, and subagents counted by model.
+- A 60-second demo GIF in the README, recorded with vhs from `demo/demo.tape` on fake data from `scripts/demo-data.ts`.
+- `docs/launch/agent-plugins-listing.md`: a draft "Show and tell" post for the Agent Plugins spec discussions (not submitted).
+
+### Changed
+- Secret masking moved to `src/mask.ts`; `maskSecrets` is still exported from `src/cli.ts`.
+
+### Fixed (review, before release)
+- Command heads mask the word after a secret-named flag (`--password x`), read quoted words whole (`DB_PASSWORD='a b'` is dropped as an env prefix) and cut quoted phrases to their first word.
+- Denial reasons are masked. Classifier and safety-check messages match only at the start of an error, so a failed grep that quotes one is not a denial; hook denials need a whole word (`blocked`, not `blocklist`).
+- `--repo` with `--denials` or `--usage` keeps the subagent files of matched sessions.
+- Usage records without a message id are never deduplicated across files.
+- `scripts/demo-data.ts` refuses to replace a `projects` folder it did not create.
+
 ## 0.2.1 - 2026-12-06
 
 ### Fixed

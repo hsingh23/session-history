@@ -1,7 +1,7 @@
 {
   "name": "session-history",
-  "version": "0.2.1",
-  "description": "Read past Claude Code sessions: what was asked, corrections, tool errors, skills, grep over messages and tool calls, sessions by the folders they touched. Read-only, secrets masked.",
+  "version": "0.3.0",
+  "description": "Read past Claude Code sessions: what was asked, corrections, tool errors, skills, grep over messages and tool calls, sessions by the folders they touched, denied tool calls and token usage. Read-only, secrets masked.",
   "license": "MIT",
   "keywords": [
     "sessions",

@@ -7,13 +7,15 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { maskSecrets } from "./mask";
+import { addUsage, CONTEXT_FLAG, emptyUsage, groupDenials, mainModel, scanDenials, scanUsage, shortModel, tokens, type DenialEvent, type Usage } from "./reports";
 
 const HELP = `claude-sessions - read past Claude Code sessions
 
 Usage:
   claude-sessions [project] [--since 7d|12h|2w|2026-11-20|all] [--grep text [--tools]]
                   [--repo path-or-name] [--session id] [--json] [--limit N] [--all]
-                  [--include-private]
+                  [--denials | --usage] [--include-private]
 
   project        folder name or path fragment (matches ~/.claude/projects/<slug>,
                  slug = path with / replaced by -). Omit to list projects. When no
@@ -28,6 +30,11 @@ Usage:
                  folder (a path, or a name under ~/projects), from any project.
                  Combine with --grep to search only those sessions.
   --session id   one session (id prefix); prints all its user messages.
+  --denials      tool calls that were denied (auto-mode classifier, safety checks,
+                 hooks, permission rules, user rejections), grouped by reason, with
+                 projects and a short masked command head. Subagents included.
+  --usage        token totals per session and project: input, cache, output, peak
+                 context (flagged over 400K) and the models subagents ran on.
   --limit N      max sessions (default 10), grep hits (default 50) or projects (30).
   --all          include subagent sidechains and subagents/*.jsonl files.
   --json         machine-readable output.
@@ -40,15 +47,18 @@ Examples:
   claude-sessions my-app --grep IndexedDB          where something was discussed
   claude-sessions --grep "my-cli " --tools -s 7d   how often a CLI was actually run
   claude-sessions --repo my-cli --since 30d        sessions that worked on ~/projects/my-cli
-  claude-sessions --session 1d5b7c4f               one session in full`;
+  claude-sessions --session 1d5b7c4f               one session in full
+  claude-sessions --denials --since 30d            what auto mode and hooks blocked
+  claude-sessions my-app --usage --since 7d        tokens and context per session`;
 
 // ---------- args ----------
 type Opts = {
   project?: string; since?: string; grep?: string; session?: string; repo?: string;
   json: boolean; limit?: number; all: boolean; tools: boolean; includePrivate: boolean;
+  denials: boolean; usage: boolean;
 };
 function parseArgs(argv: string[]): Opts {
-  const o: Opts = { json: false, all: false, tools: false, includePrivate: false };
+  const o: Opts = { json: false, all: false, tools: false, includePrivate: false, denials: false, usage: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const val = () => {
@@ -73,11 +83,15 @@ function parseArgs(argv: string[]): Opts {
     else if (flag === "--all") o.all = true;
     else if (flag === "--tools") o.tools = true;
     else if (flag === "--include-private") o.includePrivate = true;
+    else if (flag === "--denials") o.denials = true;
+    else if (flag === "--usage") o.usage = true;
     else if (a.startsWith("-")) die(`unknown option ${a} (see --help)`);
     else if (!o.project) o.project = a;
     else die(`unexpected argument ${a}`);
   }
   if (o.tools && !o.grep) die("--tools works with --grep");
+  if (o.denials && o.usage) die("use --denials or --usage, not both");
+  if ((o.denials || o.usage) && (o.grep || o.session)) die(`${o.denials ? "--denials" : "--usage"} does not combine with --grep or --session`);
   return o;
 }
 function die(msg: string, code = 2): never { console.error(`claude-sessions: ${msg}`); process.exit(code); }
@@ -97,46 +111,8 @@ export function parseSince(s: string | undefined, now = Date.now()): number {
 }
 
 // ---------- secrets ----------
-const SECRET_PATTERNS: RegExp[] = [
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)/g,
-  /\bsk-(?:ant-|proj-|or-)?[A-Za-z0-9_\-]{16,}/g,
-  /\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}/g,
-  /\bwhsec_[A-Za-z0-9]{10,}/g,
-  /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
-  /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
-  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
-  /\bxox[abprs]-[A-Za-z0-9-]{10,}/g,
-  /\bAIza[0-9A-Za-z_\-]{30,}/g,
-  /\bya29\.[0-9A-Za-z_\-]{20,}/g,
-  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g,
-  /\bnfp_[A-Za-z0-9]{20,}/g,
-  /\bsbp_[A-Za-z0-9]{20,}/g,
-  /\bnpm_[A-Za-z0-9]{20,}/g,
-  /\bglpat-[A-Za-z0-9_\-]{20,}/g,
-];
-// NAME=value / "name": "value" where the name says key/token/secret/password.
-const NAMED_SECRET =
-  /\b([A-Za-z0-9_]*(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|pwd|auth|credential|private[_-]?key|access[_-]?key)[A-Za-z0-9_]*)(["']?\s*[:=]\s*["']?)([^\s"'&,;)}\]]{8,})/gi;
-const BEARER = /\b(Bearer|Basic|token)\s+([A-Za-z0-9._~+\/=\-]{16,})/gi;
-// Quoted values may be short or hold spaces: PASSWORD="hunter2", "secret": "correct horse battery".
-const NAMED_QUOTED =
-  /\b([A-Za-z0-9_]*(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|pwd|credential|private[_-]?key|access[_-]?key)[A-Za-z0-9_]*)((?:\\?["'])?\s*[:=]\s*)(\\?["'])([^"'\\\n]{4,}?)\3/gi;
-// High-entropy blobs: 32+ chars mixing upper, lower and digits (not uuids, paths or hex SHAs).
-const BLOB = /[A-Za-z0-9+\/_\-]{32,}/g;
-
-function mask(s: string): string { return s.slice(0, 4) + "…[masked]"; }
-export function maskSecrets(text: string): string {
-  let t = text;
-  for (const re of SECRET_PATTERNS) t = t.replace(re, (m) => mask(m));
-  t = t.replace(NAMED_SECRET, (_m, name, sep, value) =>
-    /^\$|^<|^\{|^process\.env|^os\.environ|^\.\.\.$/.test(value) ? `${name}${sep}${value}` : `${name}${sep}${mask(value)}`);
-  t = t.replace(NAMED_QUOTED, (m, name, sep, q, value) =>
-    value.includes("…[masked]") || /^\$|^<|^\{|^process\.env|^os\.environ/.test(value) ? m : `${name}${sep}${q}${mask(value)}${q}`);
-  t = t.replace(BEARER, (_m, kind, value) => `${kind} ${mask(value)}`);
-  t = t.replace(BLOB, (m) =>
-    /[A-Z]/.test(m) && /[a-z]/.test(m) && /\d/.test(m) && !m.includes("/") ? mask(m) : m);
-  return t;
-}
+// maskSecrets lives in mask.ts so reports.ts can use it too.
+export { maskSecrets };
 
 // ---------- text helpers ----------
 const oneLine = (s: string) => s.replace(/\s+/g, " ").trim();
@@ -577,6 +553,113 @@ function printSession(s: Session, full: boolean) {
 }
 
 // ---------- main ----------
+// ---------- reports ----------
+// Reads files a few at a time, calling fn in file order so results stay deterministic.
+async function eachText(files: FileRef[], fn: (f: FileRef, text: string) => void, width = 8) {
+  for (let i = 0; i < files.length; i += width) {
+    const batch = files.slice(i, i + width);
+    const texts = await Promise.all(batch.map((f) => Bun.file(f.path).text()));
+    batch.forEach((f, j) => fn(f, texts[j]));
+  }
+}
+type ReportCtx = { scope: string; sinceLabel: string; hidden: number };
+async function denialsReport(files: FileRef[], since: number, o: Opts, c: ReportCtx) {
+  const home = homedir();
+  const events: (DenialEvent & { session: string; project: string })[] = [];
+  // A forked or resumed session copies earlier records into a new file: count each tool call once.
+  const seen = new Set<string>();
+  await eachText(files, (f, text) => {
+    for (const e of scanDenials(text, since, home)) {
+      if (e.id && seen.has(e.id)) continue;
+      if (e.id) seen.add(e.id);
+      events.push({ ...e, session: sessionOf(f), project: displayName(f.slug) });
+    }
+  });
+  const groups = groupDenials(events);
+  const limit = o.limit ?? 20;
+  if (o.json) {
+    console.log(JSON.stringify(groups.slice(0, limit).map((g) => ({ ...g, projects: Object.fromEntries(g.projects.slice(0, 10)), heads: Object.fromEntries(g.heads.slice(0, 10)) })), null, 1));
+    reportHidden(c.hidden, true);
+    return;
+  }
+  const kinds = new Map<string, number>();
+  for (const e of events) kinds.set(e.kind, (kinds.get(e.kind) ?? 0) + 1);
+  const nSess = new Set(events.map((e) => e.session)).size;
+  console.log(`${events.length} denied tool call${events.length === 1 ? "" : "s"} in ${nSess} session${nSess === 1 ? "" : "s"} (${c.scope}, ${c.sinceLabel}, subagents included)${groups.length > limit ? `, top ${limit} reasons shown` : ""}`);
+  if (events.length) console.log(`by kind: ${[...kinds].sort((a, b) => b[1] - a[1]).map(([k, n]) => `${n} ${k}`).join(", ")}`);
+  for (const g of groups.slice(0, limit)) {
+    console.log(`\n${String(g.count).padStart(5)}  ${g.kind}: ${g.reason}  (${g.sessions} session${g.sessions === 1 ? "" : "s"}, last ${localDate(Date.parse(g.last))})`);
+    const more = (xs: unknown[], n: number) => (xs.length > n ? `, +${xs.length - n} more` : "");
+    console.log(`       projects: ${g.projects.slice(0, 4).map(([p, n]) => `${p} ${n}`).join(", ")}${more(g.projects, 4)}`);
+    console.log(`       commands: ${g.heads.slice(0, 5).map(([h, n]) => `${h} (${n})`).join(", ")}${more(g.heads, 5)}`);
+  }
+  reportHidden(c.hidden, false);
+}
+
+type UsageRow = { session: string; project: string; last: number; main: Usage; subagents: Usage; subagent_models: Record<string, number> };
+const total = (u: Usage) => u.input + u.cache_write + u.cache_read + u.output;
+async function usageReport(files: FileRef[], since: number, o: Opts, c: ReportCtx) {
+  const rows = new Map<string, UsageRow>();
+  const seen = new Set<string>();
+  await eachText(files, (f, text) => {
+    const u = scanUsage(text, since, seen);
+    if (!u.requests) return;
+    const id = sessionOf(f);
+    let r = rows.get(id);
+    if (!r) rows.set(id, (r = { session: id, project: displayName(f.slug), last: 0, main: emptyUsage(), subagents: emptyUsage(), subagent_models: {} }));
+    r.last = Math.max(r.last, f.last ?? f.mtime);
+    if (f.subagentOf) {
+      r.subagents = addUsage(r.subagents, u);
+      const m = mainModel(u);
+      if (m) r.subagent_models[m] = (r.subagent_models[m] ?? 0) + 1;
+    } else r.main = addUsage(r.main, u);
+  });
+  const list = [...rows.values()].sort((a, b) => total(b.main) + total(b.subagents) - total(a.main) - total(a.subagents));
+  const projects = new Map<string, { project: string; sessions: number; over: number; usage: Usage }>();
+  const subModels: Record<string, number> = {};
+  let all = emptyUsage();
+  for (const r of list) {
+    const both = addUsage(r.main, r.subagents);
+    all = addUsage(all, both);
+    let p = projects.get(r.project);
+    if (!p) projects.set(r.project, (p = { project: r.project, sessions: 0, over: 0, usage: emptyUsage() }));
+    p.sessions++;
+    if (r.main.peak_context > CONTEXT_FLAG) p.over++;
+    p.usage = addUsage(p.usage, both);
+    for (const [m, n] of Object.entries(r.subagent_models)) subModels[m] = (subModels[m] ?? 0) + n;
+  }
+  const plist = [...projects.values()].sort((a, b) => total(b.usage) - total(a.usage));
+  const over = list.filter((r) => r.main.peak_context > CONTEXT_FLAG).length;
+  const limit = o.limit ?? 15;
+  if (o.json) {
+    console.log(JSON.stringify({
+      sessions: list.slice(0, limit).map((r) => ({ ...r, last: new Date(r.last).toISOString(), over_400k: r.main.peak_context > CONTEXT_FLAG })),
+      projects: plist, totals: all, sessions_over_400k: over, subagent_models: subModels,
+    }, null, 1));
+    reportHidden(c.hidden, true);
+    return;
+  }
+  const models = (m: Record<string, number>) => Object.entries(m).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${n} ${shortModel(k)}`).join(", ");
+  console.log(`token usage: ${list.length} sessions (${c.scope}, ${c.sinceLabel}, subagents included)${list.length > limit ? `, top ${limit} by tokens shown` : ""}`);
+  console.log(`total: ${tokens(all.input + all.cache_write)} input, ${tokens(all.cache_read)} cache read, ${tokens(all.output)} output in ${all.requests} requests; ${over} session${over === 1 ? "" : "s"} over ${tokens(CONTEXT_FLAG)} context`);
+  if (Object.keys(subModels).length) console.log(`subagents by model: ${models(subModels)}`);
+  if (!list.length) { reportHidden(c.hidden, false); return; }
+  const w = Math.min(40, Math.max(7, ...list.slice(0, limit).map((r) => r.project.length)));
+  console.log(`\nsession   ${"project".padEnd(w)}  requests     input  cache rd   output  peak ctx  model`);
+  for (const r of list.slice(0, limit)) {
+    const u = addUsage(r.main, r.subagents);
+    const peak = tokens(r.main.peak_context) + (r.main.peak_context > CONTEXT_FLAG ? " !" : "  ");
+    const subs = Object.keys(r.subagent_models).length ? `; subagents: ${models(r.subagent_models)}` : "";
+    console.log(`${r.session.slice(0, 8)}  ${trunc(r.project, w).padEnd(w)}  ${String(u.requests).padStart(8)}  ${tokens(u.input + u.cache_write).padStart(8)}  ${tokens(u.cache_read).padStart(8)}  ${tokens(u.output).padStart(7)}  ${peak.padStart(8)}  ${shortModel(mainModel(r.main) ?? "-")}${subs}`);
+  }
+  console.log(`\nby project (${Math.min(plist.length, 10)} of ${plist.length})`);
+  const pw = Math.min(40, Math.max(7, ...plist.slice(0, 10).map((p) => p.project.length)));
+  for (const p of plist.slice(0, 10))
+    console.log(`${trunc(p.project, pw).padEnd(pw)}  ${String(p.sessions).padStart(4)} session${p.sessions === 1 ? " " : "s"}  ${tokens(p.usage.input + p.usage.cache_write).padStart(7)} input  ${tokens(p.usage.cache_read).padStart(7)} cache rd  ${tokens(p.usage.output).padStart(6)} output${p.over ? `  ${p.over} over ${tokens(CONTEXT_FLAG)}` : ""}`);
+  console.log(`\n! = a request's context (input + cache) passed ${tokens(CONTEXT_FLAG)} in the main thread`);
+  reportHidden(c.hidden, false);
+}
+
 async function main() {
   const t0 = performance.now();
   const o = parseArgs(process.argv.slice(2));
@@ -611,7 +694,8 @@ async function main() {
   const sinceLabel = since ? `since ${localDate(since)} ${localTime(since)}` : "all time";
 
   // No project, no grep, no session, no repo: list projects.
-  if (!o.project && !o.grep && !o.session && !repo) {
+  const report = o.denials || o.usage;
+  if (!o.project && !o.grep && !o.session && !repo && !report) {
     const limit = o.limit ?? 30;
     const rows = (await Promise.all(listProjectDirs().map(async (slug) => {
       const files = (await withActivity(sessionFiles(slug, since, false), since)).filter((f) => !isPrivateSession(f.id));
@@ -633,12 +717,14 @@ async function main() {
     return;
   }
 
-  let files = (slugs ?? listProjectDirs()).flatMap((slug) => sessionFiles(slug, since, o.all));
-  const hidden = await hiddenCount(since, files, o.all, o.project);
+  // Reports read subagent files too: denials happen there, and --usage counts their models.
+  const withSubs = o.all || report;
+  let files = (slugs ?? listProjectDirs()).flatMap((slug) => sessionFiles(slug, since, withSubs));
+  const hidden = await hiddenCount(since, files, withSubs, o.project);
   files = files.filter((f) => !isPrivateSession(sessionOf(f)));
   if (o.session) {
     const id = o.session.toLowerCase();
-    files = files.filter((f) => f.id.toLowerCase().startsWith(id) || (o.all && f.subagentOf?.toLowerCase().startsWith(id)));
+    files = files.filter((f) => f.id.toLowerCase().startsWith(id) || (withSubs && f.subagentOf?.toLowerCase().startsWith(id)));
     if (!files.length) die(`no session ${o.session}${o.project ? ` in ${o.project}` : ""} ${sinceLabel}${hidden ? " (private sessions are hidden; --include-private to search them)" : ""}`);
   }
   files = await withActivity(files, since);
@@ -651,9 +737,16 @@ async function main() {
       const r = await repoRefs(f, since, repo.re, o.all);
       if (r) { refs.set(f.path, r); kept.push(f); }
     }));
+    // Reports count a matched session's subagents too, even when a subagent itself ran elsewhere.
+    if (report) {
+      const sessions = new Set(kept.map(sessionOf));
+      for (const f of files) if (f.subagentOf && sessions.has(f.subagentOf) && !refs.has(f.path)) kept.push(f);
+    }
     files = kept.sort((a, b) => b.last! - a.last!);
   }
   const scope = repo ? `sessions that touched ${repo.label}` : o.project ?? "all projects";
+  if (o.denials) { await denialsReport(files, since, o, { scope, sinceLabel, hidden }); console.error(`\n${elapsed()}`); return; }
+  if (o.usage) { await usageReport(files, since, o, { scope, sinceLabel, hidden }); console.error(`\n${elapsed()}`); return; }
 
   if (o.grep) {
     const limit = o.limit ?? 50;

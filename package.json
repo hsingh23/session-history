@@ -1,7 +1,7 @@
 {
   "name": "claude-sessions",
-  "version": "0.2.1",
-  "description": "Read past Claude Code sessions: user messages, corrections, tool errors, skills, grep over messages and tool calls, sessions by folder",
+  "version": "0.3.0",
+  "description": "Read past Claude Code sessions: user messages, corrections, tool errors, skills, grep over messages and tool calls, sessions by folder, denials, token usage",
   "type": "module",
   "bin": {
     "claude-sessions": "./src/cli.ts"
@@ -19,6 +19,8 @@
   "license": "MIT",
   "files": [
     "src/cli.ts",
+    "src/mask.ts",
+    "src/reports.ts",
     "skills",
     "plugin.json",
     ".claude-plugin",

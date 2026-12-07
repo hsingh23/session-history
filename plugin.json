@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "session-history",
-  "version": "0.2.1",
-  "description": "Read past Claude Code sessions from the terminal: what was asked, corrections, tool errors, skills used, fast grep over messages and tool calls, sessions by the folders they touched. Read-only, secrets masked.",
+  "version": "0.3.0",
+  "description": "Read past Claude Code sessions from the terminal: what was asked, corrections, tool errors, skills used, fast grep over messages and tool calls, sessions by the folders they touched, denied tool calls and token usage. Read-only, secrets masked.",
   "license": "MIT",
   "keywords": [
     "claude-code",
