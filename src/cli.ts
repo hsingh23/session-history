@@ -6,7 +6,7 @@
 // out unless --include-private is given.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { maskSecrets } from "./mask";
 import { addUsage, CONTEXT_FLAG, emptyUsage, groupDenials, mainModel, scanDenials, scanUsage, shortModel, tokens, type DenialEvent, type Usage } from "./reports";
 
@@ -104,8 +104,7 @@ export function parseSince(s: string | undefined, now = Date.now()): number {
     const unit = { h: 3600e3, d: 86400e3, w: 7 * 86400e3, m: 30 * 86400e3 }[m[2].toLowerCase() as "h"];
     return now - n * unit;
   }
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return new Date(`${s}T00:00:00`).getTime(); // local midnight
-  const t = Date.parse(s);
+  const t = Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s}T00:00:00` : s); // a bare date is local midnight
   if (Number.isNaN(t)) die(`bad --since ${s} (use 7d, 12h, 2w, 2026-11-20 or all)`);
   return t;
 }
@@ -137,12 +136,12 @@ export function grepNeedles(text: string): { needle: RegExp; raw: RegExp } {
 // Mask the whole line first, then cut the window around the match: cutting first can split a
 // key so that no pattern recognises the half that is printed.
 export function snippet(line: string, needle: RegExp): string | null {
-  const l = maskSecrets(oneLine(line));
+  const l = maskSecrets(line);
   const hit = needle.exec(l);
   if (!hit) return null; // the only match was inside a masked secret
   const i = hit.index, stop = i + hit[0].length + 110;
   const from = Math.max(0, i - 90);
-  return (from > 0 ? "…" : "") + l.slice(from, stop).trim() + (stop < l.length ? "…" : "");
+  return (from > 0 ? "…" : "") + oneLine(l.slice(from, stop)) + (stop < l.length ? "…" : "");
 }
 // Searchable text of a tool call's input: the command for Bash, otherwise every string field
 // as "key: value" (file_path, pattern, url, query, old_string, content, ...).
@@ -241,10 +240,10 @@ function hiddenProjectDirs(fragment?: string): string[] {
   return fragment ? matchSlugs(hidden, fragment) : hidden;
 }
 function matchSlugs(all: string[], fragment: string): string[] {
-  const frag = expandHome(fragment).replace(/\/+$/, "");
+  const frag = (/^\.\.?(\/|$)/.test(fragment) ? resolve(fragment) : expandHome(fragment)).replace(/\/+$/, "");
   const s = slugify(frag).toLowerCase();
   const exact = all.filter((d) => d.toLowerCase() === s);
-  if (exact.length && frag.startsWith("/")) {
+  if (exact.length && isAbsolute(frag)) {
     // Absolute path: that folder plus its worktrees.
     return all.filter((d) => d.toLowerCase() === s || d.toLowerCase().startsWith(s + "--claude-worktrees-"));
   }
@@ -256,14 +255,17 @@ type FileRef = { path: string; slug: string; id: string; mtime: number; size: nu
 // mtime is not activity: the app rewrites metadata records (cost-state, last-prompt)
 // long after a session ends. Read the newest record timestamp from the file's tail.
 const TS_RE = /"timestamp":\s*"([^"]+)"/g;
+// Tool inputs and results can hold a "timestamp" of their own, so a candidate line is parsed
+// for the record's. Newest lines come last: going backwards parses about one line per file.
 async function lastTimestamp(f: FileRef): Promise<number> {
   for (const n of [65536, 1 << 20, 8 << 20]) {
     const from = Math.max(0, f.size - n);
     const chunk = await Bun.file(f.path).slice(from, f.size).text();
     let last = "";
-    for (const line of chunk.split("\n")) {
+    for (const line of chunk.split("\n").reverse()) {
       if (!line.includes('"type":"user"') && !line.includes('"type":"assistant"')) continue;
-      for (const m of line.matchAll(TS_RE)) if (m[1] > last) last = m[1];
+      if (![...line.matchAll(TS_RE)].some((m) => m[1] > last)) continue;
+      try { const ts = JSON.parse(line).timestamp; if (ts > last) last = ts; } catch { /* the line the tail starts in */ }
     }
     if (last) return Date.parse(last);
     if (from === 0) break;
@@ -304,8 +306,8 @@ const sessionOf = (f: FileRef) => f.subagentOf ?? f.id;
 // With a project fragment, only private projects matching it are counted.
 async function hiddenCount(since: number, shownFiles: FileRef[], withSubagents: boolean, fragment?: string): Promise<number> {
   const hidden = hiddenProjectDirs(fragment).flatMap((slug) => sessionFiles(slug, since, withSubagents));
-  const active = await withActivity(hidden, since);
-  return active.length + shownFiles.filter((f) => isPrivateSession(sessionOf(f))).length;
+  const active = await withActivity([...hidden, ...shownFiles.filter((f) => isPrivateSession(sessionOf(f)))], since);
+  return new Set(active.map(sessionOf)).size;
 }
 function reportHidden(n: number, json: boolean) {
   if (!n) return;
@@ -318,16 +320,18 @@ function reportHidden(n: number, json: boolean) {
 // input (file path, Bash command, glob, ...) names a path inside it. Text that only mentions
 // the path does not count, and neither do tool results.
 export function repoTarget(arg: string): { path: string; label: string; re: RegExp } {
-  const isPath = /^[~\/$.]/.test(arg) || arg.includes("/");
+  const isPath = /^[~\/$.]/.test(arg) || arg.includes("/") || isAbsolute(arg);
   const p = isPath ? resolve(expandHome(arg)) : join(homedir(), "projects", arg);
   const home = homedir();
-  const label = p.startsWith(home + "/") ? "~" + p.slice(home.length) : p;
+  const label = p.startsWith(home + sep) ? "~" + p.slice(home.length) : p;
   const end = "(?![A-Za-z0-9_-])(?!\\.[A-Za-z0-9])";
-  const projects = join(home, "projects") + "/";
+  const projects = join(home, "projects") + sep;
+  // Windows paths use \, doubled in the raw JSONL; the same session may also write them with /.
+  const pathRe = (s: string) => s.split(sep).map(escRe).join("[\\\\/]+");
   // Under ~/projects, match "projects/<name>" so ~/, $HOME/ and absolute forms all count.
   const body = p.startsWith(projects)
-    ? `(?<![A-Za-z0-9_.-])projects/${escRe(p.slice(projects.length))}`
-    : `(?:${escRe(p)}${label !== p ? `|~${escRe(label.slice(1))}|\\$HOME${escRe(label.slice(1))}` : ""})`;
+    ? `(?<![A-Za-z0-9_.-])projects[\\\\/]+${pathRe(p.slice(projects.length))}`
+    : `(?:${pathRe(p)}${label !== p ? `|~${pathRe(label.slice(1))}|\\$HOME${pathRe(label.slice(1))}` : ""})`;
   return { path: p, label, re: new RegExp(body + end) };
 }
 export type RepoRefs = { cwd: number; files: number; commands: number; other: number };
@@ -398,14 +402,15 @@ function cleanUserText(raw: string, r: any, s: Session | null): string | null {
   if (raw.includes("[Request interrupted")) { if (s) s.interrupts++; return null; }
   const sched = /^<scheduled-task name="([^"]+)"/.exec(raw);
   if (sched) { if (s) s.scheduled = sched[1]; return null; }
-  if (raw.startsWith("<") || raw.includes("tool_use_id")) return null;
   if (r.isCompactSummary || raw.startsWith("This session is being continued from a previous conversation")) return null;
-  const clean = raw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "").trim();
-  return clean || null;
+  // Added in front of what the user typed, so they go before the "<" test.
+  const clean = raw.replace(/<(system-reminder|ide_opened_file|ide_selection)>[\s\S]*?<\/\1>/g, "").trim();
+  return !clean || clean.startsWith("<") || clean.includes("tool_use_id") ? null : clean;
 }
 
 function errorLine(content: unknown): string {
-  const t = typeof content === "string" ? content : Array.isArray(content) ? textOf(content) : String(content ?? "");
+  // Masked before it is cut to a line and a length: half a key matches no pattern.
+  const t = maskSecrets(typeof content === "string" ? content : Array.isArray(content) ? textOf(content) : String(content ?? ""));
   const lines = t.split("\n").map((l) => l.trim()).filter(Boolean);
   const exit = lines[0] && /^Exit code \d+$/.test(lines[0]) ? lines.shift()!.replace("Exit code ", "exit ") + ": " : "";
   // Prefer the line that says what went wrong over leading stdout noise.
@@ -472,13 +477,14 @@ async function parseSession(f: FileRef, since: number, opts: { all: boolean; gre
       if (Array.isArray(content)) {
         for (const c of content) {
           if (c && c.type === "tool_result" && c.is_error) {
-            s.tool_errors.push({ ts, tool: toolNames.get(c.tool_use_id) ?? "?", error: maskSecrets(trunc(errorLine(c.content), 220)) });
+            s.tool_errors.push({ ts, tool: toolNames.get(c.tool_use_id) ?? "?", error: trunc(errorLine(c.content), 220) });
           }
         }
       }
       const clean = cleanUserText(textOf(content), r, s);
       if (!clean) continue;
-      const m = { ts, text: maskSecrets(clean.length > 4000 ? clean.slice(0, 4000) + "…" : clean) };
+      const masked = maskSecrets(clean);
+      const m = { ts, text: masked.length > 4000 ? masked.slice(0, 4000) + "…" : masked };
       if (s.user_messages.length > 0 && isCorrection(clean)) s.corrections.push(m);
       s.user_messages.push(m);
     } else {
@@ -552,7 +558,6 @@ function printSession(s: Session, full: boolean) {
   if (used.length) console.log(`  skills: ${uniqCounts(used)}`);
 }
 
-// ---------- main ----------
 // ---------- reports ----------
 // Reads files a few at a time, calling fn in file order so results stay deterministic.
 async function eachText(files: FileRef[], fn: (f: FileRef, text: string) => void, width = 8) {
@@ -660,6 +665,7 @@ async function usageReport(files: FileRef[], since: number, o: Opts, c: ReportCt
   reportHidden(c.hidden, false);
 }
 
+// ---------- main ----------
 async function main() {
   const t0 = performance.now();
   const o = parseArgs(process.argv.slice(2));
@@ -734,7 +740,7 @@ async function main() {
   if (repo) {
     const kept: FileRef[] = [];
     await Promise.all(files.map(async (f) => {
-      const r = await repoRefs(f, since, repo.re, o.all);
+      const r = await repoRefs(f, since, repo.re, withSubs);
       if (r) { refs.set(f.path, r); kept.push(f); }
     }));
     // Reports count a matched session's subagents too, even when a subagent itself ran elsewhere.
@@ -794,7 +800,7 @@ async function main() {
   }
   out.sort((a, b) => b.last_ts!.localeCompare(a.last_ts!));
   if (o.json) { console.log(JSON.stringify(out, null, 1)); reportHidden(hidden, true); return; }
-  const more = files.length > out.length ? ` (newest ${out.length} of ${files.length}; --limit for more)` : "";
+  const more = out.length >= limit && files.length > out.length ? ` (newest ${out.length} of ${files.length}; --limit for more)` : "";
   console.log(`${out.length} ${repo ? scope : `sessions in ${scope}`} ${sinceLabel}${more}`);
   if (repo && files.length) {
     const lead = files.map((f) => ({ f, n: refsTotal(refs.get(f.path)!) })).sort((a, b) => b.n - a.n).slice(0, 3)

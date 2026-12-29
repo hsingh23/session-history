@@ -58,7 +58,7 @@ function safeWord(w: string, home: string): string {
   if (home) x = x.split(home).join("~").split(home.replace(/[^A-Za-z0-9]/g, "-")).join("~");
   const eq = x.indexOf("=");
   if (eq > 0) return x.slice(0, eq + 1) + "…"; // NAME=..., --token=...
-  if (maskSecrets(x) !== x) return "…";
+  if (x.includes("…[masked]") || maskSecrets(x) !== x) return "…";
   if (/[A-Za-z0-9+\/_\-]{20,}/.test(x) && /\d/.test(x) && /[A-Za-z]/.test(x) && !x.includes("/")) return "…";
   return trimTo(x, 32);
 }
@@ -67,7 +67,9 @@ const SKIP_SEGMENT = /^(cd|pushd|export|source|\.|set|sleep|true|echo|printf)$/;
 export function commandHead(tool: string, input: unknown, home = ""): string {
   const i: any = input && typeof input === "object" ? input : {};
   if (tool === "Bash" && typeof i.command === "string") {
-    const segs = i.command.split(/\s*(?:&&|\|\||;|\||\n)\s*/).map((s: string) => s.trim()).filter(Boolean);
+    // Mask the whole command first: contextual patterns ("Bearer <token>", "token: <value>") need
+    // the words around a secret, which are gone once the command is split into words.
+    const segs = maskSecrets(i.command).split(/\s*(?:&&|\|\||;|\||\n)\s*/).map((s: string) => s.trim()).filter(Boolean);
     // Leading NAME=value words are an env prefix and are dropped, except NAME=$(cmd ...), whose
     // command is what ran: "TOKEN=$(python3 -c ..." keeps "TOKEN=$(python3 -c".
     // Quote-aware: DB_PASSWORD='a b' is one word, so the whole assignment is dropped.
