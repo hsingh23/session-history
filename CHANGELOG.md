@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- `--denials` command heads mask secrets on the whole command before splitting it into words, so contextual secrets (`mytool Bearer <token>`, `token <value>`) are no longer printed when they are not quoted.
+- `--repo` with `--denials` or `--usage` matches a session through its inline sidechain records without needing `--all`.
+- A password inside a URL (`https://user:secret@host`, `postgres://admin:pw@db`) is masked whole in every output, including `--denials` command heads, which showed its first 32 characters. `$VAR` references are kept.
+- The password in `curl -u user:password` is masked in every output.
+- Tool errors and long messages are masked before they are cut to length, so half a key at the cut is no longer printed.
+- What you typed after an IDE note (`<ide_opened_file>`, `<ide_selection>`) or a `<system-reminder>` is no longer dropped from messages and `--grep`.
+- `--grep` finds text with leading or repeated spaces.
+- A session whose tool results hold a `timestamp` of their own no longer goes missing from the list or gets a wrong last activity.
+- `claude-sessions .` shows this folder's sessions, not every project's.
+- A date that doesn't exist (`--since 2026-13-45`) is an error instead of an empty "all time" list.
+- `--repo` matches Windows paths.
+- "N private sessions hidden" counts sessions, not their subagent files, and "--limit for more" shows only when sessions were left out.
+
 ## 0.3.0 - 2026-12-06
 
 ### Added

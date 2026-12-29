@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { classifyDenial, commandHead, groupDenials, scanDenials, scanUsage } from "./reports";
+import { maskSecrets } from "./mask";
 
 const ts = new Date().toISOString();
 const jl = (...rows: object[]) => rows.map((r) => JSON.stringify(r)).join("\n") + "\n";
@@ -35,6 +36,13 @@ describe("commandHead", () => {
     expect(commandHead("Bash", { command: "TOKEN=$(security find-generic-password -w)" }, home)).toBe("Bash: TOKEN=$(security find-generic-password -w)");
     expect(commandHead("Bash", { command: "ls /Users/me/projects/a" }, home)).toBe("Bash: ls ~/projects/a");
     expect(commandHead("Bash", { command: "cat /tmp/-Users-me-projects-a/out" }, home)).toBe("Bash: cat /tmp/~-projects-a/out");
+  });
+  test("curl -u user:password hides the password, in heads and in any masked text", () => {
+    expect(commandHead("Bash", { command: "curl -u admin:hunter2 https://x" })).toBe("Bash: curl -u …");
+    expect(maskSecrets("curl -s -u 'admin:hunter2' https://x")).toBe("curl -s -u 'admin:…[masked]' https://x");
+    expect(maskSecrets("curl --user=admin:hunter2 https://x")).toBe("curl --user=admin:…[masked] https://x");
+    for (const plain of ["curl -u $USER:$PASS https://x", "git push -u origin main:main", "locust -u http://localhost:8080"])
+      expect(maskSecrets(plain)).toBe(plain);
   });
   test("other tools: a name and one safe field", () => {
     expect(commandHead("Write", { file_path: "/Users/me/secret/notes.md", content: "x" }, home)).toBe("Write: notes.md");
@@ -101,6 +109,21 @@ describe("review fixes (0.3.0)", () => {
     expect(classifyDenial("Permission to use Bash with npm test in ./src has been denied.")).toEqual({ kind: "permission rule", reason: "Bash" });
     const d = classifyDenial("Permission for this action was denied by the Claude Code auto mode classifier. Reason: [sk-ant-api03-abcdefghijklmnopqrstuv]");
     expect(d?.reason).not.toContain("abcdefghijklmnop");
+  });
+  test("contextual secrets are masked on the whole command, before it is split into words", () => {
+    for (const command of [
+      "printf 'Bearer abcdefghijklmnopqrstuvwx' > /tmp/header",
+      "mytool Bearer abcdefghijklmnopqrstuvwx",
+      "mytool token abcdefghijklmnopqrstuvwx",
+      "curl -H Authorization:Bearer abcdefghijklmnopqrstuvwx https://x",
+    ]) expect(commandHead("Bash", { command })).not.toContain("abcdefghijklmnop");
+    expect(commandHead("Bash", { command: "TOKEN=$(security find-generic-password -w)" })).toBe("Bash: TOKEN=$(security find-generic-password -w)");
+  });
+  test("a password inside a URL is masked whole, in heads and in any masked text", () => {
+    expect(commandHead("Bash", { command: "git clone https://user:abcdefghijklmnopqrstuvwx@github.com/x" })).toBe("Bash: git clone …");
+    expect(maskSecrets("psql postgres://admin:hunter22@db.local/app")).toBe("psql postgres://admin:…[masked]@db.local/app");
+    expect(maskSecrets("git clone https://x:$GH_TOKEN@github.com/a")).toContain("$GH_TOKEN");
+    expect(maskSecrets("ssh git@github.com:org/repo and https://example.com:8443/a")).toBe("ssh git@github.com:org/repo and https://example.com:8443/a");
   });
   test("usage records without a message id are never matched across files", () => {
     const text = jl({ type: "assistant", timestamp: ts, message: { model: "claude-opus-5-5", usage: { input_tokens: 1, output_tokens: 1 }, content: [] } });

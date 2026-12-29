@@ -23,6 +23,10 @@ const BEARER = /\b(Bearer|Basic|token)\s+([A-Za-z0-9._~+\/=\-]{16,})/gi;
 // Quoted values may be short or hold spaces: PASSWORD="hunter2", "secret": "correct horse battery".
 const NAMED_QUOTED =
   /\b([A-Za-z0-9_]*(?:api[_-]?key|apikey|secret|token|passw(?:or)?d|pwd|credential|private[_-]?key|access[_-]?key)[A-Za-z0-9_]*)((?:\\?["'])?\s*[:=]\s*)(\\?["'])([^"'\\\n]{4,}?)\3/gi;
+// scheme://user:password@host: the password is replaced whole (it may be short), the user kept.
+const URL_USERINFO = /\b([a-z][a-z0-9+.-]*:\/\/[^\s\/:@]+):([^\s\/@]+)@/gi;
+// curl -u user:password, --user=user:password: a short password matches nothing else.
+const USER_FLAG = /(\s(?:-u\s+|--user[\s=]+)["']?[^\s:"'\/]+):(?!\/\/)([^\s"']+)/g;
 // High-entropy blobs: 32+ chars mixing upper, lower and digits (not uuids, paths or hex SHAs).
 const BLOB = /[A-Za-z0-9+\/_\-]{32,}/g;
 
@@ -34,6 +38,8 @@ export function maskSecrets(text: string): string {
     /^\$|^<|^\{|^process\.env|^os\.environ|^\.\.\.$/.test(value) ? `${name}${sep}${value}` : `${name}${sep}${mask(value)}`);
   t = t.replace(NAMED_QUOTED, (m, name, sep, q, value) =>
     value.includes("…[masked]") || /^\$|^<|^\{|^process\.env|^os\.environ/.test(value) ? m : `${name}${sep}${q}${mask(value)}${q}`);
+  t = t.replace(URL_USERINFO, (m, pre, pw) => (/^\$/.test(pw) || pw.includes("…[masked]") ? m : `${pre}:…[masked]@`));
+  t = t.replace(USER_FLAG, (m, pre, pw) => (/^\$/.test(pw) || pw.includes("…[masked]") ? m : `${pre}:…[masked]`));
   t = t.replace(BEARER, (_m, kind, value) => `${kind} ${mask(value)}`);
   t = t.replace(BLOB, (m) =>
     /[A-Z]/.test(m) && /[a-z]/.test(m) && /\d/.test(m) && !m.includes("/") ? mask(m) : m);
